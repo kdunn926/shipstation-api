@@ -19,12 +19,16 @@ import java.util.Base64;
 import java.util.List;
 
 
-public class API {
+public class API implements AutoCloseable {
 
     private String apiBaseURL;
     private String apiKey;
     private String apiSecret;
+    private final String authorizationHeader;
     private ObjectMapper mapper;
+    private final Object clientLock = new Object();
+    private volatile Client client;
+    private volatile boolean closed;
 
     public interface OmitShippingFields {
         @JsonIgnore
@@ -42,8 +46,46 @@ public class API {
         apiBaseURL = BaseURL;
         apiKey = key;
         apiSecret = secret;
+        String auth = apiKey + ":" + apiSecret;
+        authorizationHeader = "Basic " + Base64.getEncoder().encodeToString(auth.getBytes());
         mapper = new ObjectMapper();
         mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, !ignoreUnknownFields);
+    }
+
+    private Client getClient() {
+        if (closed) {
+            throw new IllegalStateException("API client has been closed");
+        }
+        Client current = client;
+        if (current == null) {
+            synchronized (clientLock) {
+                if (closed) {
+                    throw new IllegalStateException("API client has been closed");
+                }
+                current = client;
+                if (current == null) {
+                    current = ClientBuilder.newClient();
+                    client = current;
+                }
+            }
+        }
+        return current;
+    }
+
+    @Override
+    public void close() {
+        Client toClose;
+        synchronized (clientLock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            toClose = client;
+            client = null;
+        }
+        if (toClose != null) {
+            toClose.close();
+        }
     }
 
     private boolean checkRateLimit(Response response) throws InterruptedException {
@@ -53,9 +95,13 @@ public class API {
             // http://docs.shipstation.apiary.io/#introduction/shipstation-api-requirements/api-rate-limits
             long sec = 40;// default reset time 40 seconds
 
-            // parse header that defines how long to wait
-            if (response.getHeaders().containsKey("X-Rate-Limit-Reset")) {
-                sec = Long.parseLong((String) response.getHeaders().get("X-Rate-Limit-Reset").get(0));
+            try {
+                // parse header that defines how long to wait
+                if (response.getHeaders().containsKey("X-Rate-Limit-Reset")) {
+                    sec = Long.parseLong((String) response.getHeaders().get("X-Rate-Limit-Reset").get(0));
+                }
+            } finally {
+                response.close();
             }
             System.out.println("ShipStation API got (429)- Sleeping for " + (sec + 1) + " seconds");
 
@@ -74,14 +120,10 @@ public class API {
 
         do {
 
-            // auth
-            String auth = apiKey + ":" + apiSecret;
-            String authB64 = Base64.getEncoder().encodeToString(auth.getBytes());
-
             // HTTP request
-            Client client = ClientBuilder.newClient();
+            Client client = getClient();
             response = client.target(api_url).request(MediaType.APPLICATION_JSON_TYPE)
-                    .header("Authorization", "Basic " + authB64).post(payload);
+                    .header("Authorization", authorizationHeader).post(payload);
 
             // check if we need to wait
             if (response != null) {
@@ -101,14 +143,10 @@ public class API {
 
         do {
 
-            // auth
-            String auth = apiKey + ":" + apiSecret;
-            String authB64 = Base64.getEncoder().encodeToString(auth.getBytes());
-
             // HTTP request
-            Client client = ClientBuilder.newClient();
+            Client client = getClient();
             response = client.target(api_url).request(MediaType.TEXT_PLAIN_TYPE)
-                    .header("Authorization", "Basic " + authB64).get();
+                    .header("Authorization", authorizationHeader).get();
 
             // check if we need to wait
             if (response != null) {
@@ -128,14 +166,10 @@ public class API {
 
         do {
 
-            // auth
-            String auth = apiKey + ":" + apiSecret;
-            String authB64 = Base64.getEncoder().encodeToString(auth.getBytes());
-
             // HTTP request
-            Client client = ClientBuilder.newClient();
+            Client client = getClient();
             response = client.target(api_url).request(MediaType.APPLICATION_JSON_TYPE)
-                    .header("Authorization", "Basic " + authB64).delete();
+                    .header("Authorization", authorizationHeader).delete();
 
             // check if we need to wait
             if (response != null) {
@@ -155,14 +189,10 @@ public class API {
 
         do {
 
-            // auth
-            String auth = apiKey + ":" + apiSecret;
-            String authB64 = Base64.getEncoder().encodeToString(auth.getBytes());
-
             // HTTP request
-            Client client = ClientBuilder.newClient();
+            Client client = getClient();
             response = client.target(api_url).request(MediaType.APPLICATION_JSON_TYPE)
-                    .header("Authorization", "Basic " + authB64).put(payload);
+                    .header("Authorization", authorizationHeader).put(payload);
 
             // check if we need to wait
             if (response != null) {
@@ -491,5 +521,12 @@ public class API {
 
     public void unsubscribeToWebhook(long webhookId) throws IOException, InterruptedException {
         Response res = DELETE(apiBaseURL + "/webhooks/webhookId/" + webhookId);
+        try {
+            // Response body is unused; close to release underlying connection resources.
+        } finally {
+            if (res != null) {
+                res.close();
+            }
+        }
     }
 }

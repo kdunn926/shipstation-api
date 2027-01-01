@@ -1,11 +1,16 @@
 package com.apex.shipstation;
 
-import java.util.ArrayList;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.math.BigDecimal;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.ws.rs.client.Client;
 import javax.ws.rs.client.ClientBuilder;
@@ -13,18 +18,21 @@ import javax.ws.rs.client.Entity;
 import javax.ws.rs.client.Invocation;
 import javax.ws.rs.client.WebTarget;
 import javax.ws.rs.core.MediaType;
+import javax.ws.rs.core.MultivaluedHashMap;
+import javax.ws.rs.core.MultivaluedMap;
 import javax.ws.rs.core.Response;
+
+import com.sun.net.httpserver.HttpServer;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 
 import org.junit.runner.RunWith;
-import org.mockito.ArgumentCaptor;
-import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.mockito.MockitoAnnotations;
@@ -41,6 +49,7 @@ import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
 import com.apex.shipstation.model.Address;
 import com.apex.shipstation.model.Order;
 import com.apex.shipstation.model.OrderItem;
+import com.apex.shipstation.model.Product;
 
 public class ShipStationAPITests {
 
@@ -446,5 +455,139 @@ public class ShipStationAPITests {
 
         // Assert - verify authentication header was set
         verify(mockInvocationBuilder).header(eq("Authorization"), anyString());
+    }
+
+    @Test
+    void testClientIsLazilyCreatedAndReusedAcrossRequests() throws Exception {
+        // Constructor in setUp() must not eagerly allocate a Client
+        mockClientBuilder.verify(ClientBuilder::newClient, never());
+
+        when(mockInvocationBuilder.get()).thenReturn(mockResponse);
+        when(mockInvocationBuilder.post(any(Entity.class))).thenReturn(mockResponse);
+        when(mockInvocationBuilder.put(any(Entity.class))).thenReturn(mockResponse);
+        when(mockInvocationBuilder.delete()).thenReturn(mockResponse);
+        when(mockResponse.getStatus()).thenReturn(200);
+        when(mockResponse.readEntity(String.class)).thenReturn("{}");
+
+        Product product = new Product();
+        product.setProductId(42L);
+
+        shipStationService.getOrder(12345);
+        shipStationService.createOrder(makeTestOrder());
+        shipStationService.updateProduct(product);
+        shipStationService.deleteOrder(12345);
+
+        mockClientBuilder.verify(ClientBuilder::newClient, times(1));
+
+        String expectedAuth = "Basic " + Base64.getEncoder().encodeToString("key:secret".getBytes());
+        verify(mockInvocationBuilder, times(4)).header("Authorization", expectedAuth);
+    }
+
+    @Test
+    void testRateLimitRetryReusesClientAndCloses429Response() throws Exception {
+        Response rateLimitedResponse = mock(Response.class);
+        MultivaluedMap<String, Object> headers = new MultivaluedHashMap<>();
+        headers.putSingle("X-Rate-Limit-Reset", "-1");
+
+        when(rateLimitedResponse.getStatus()).thenReturn(429);
+        when(rateLimitedResponse.getHeaders()).thenReturn(headers);
+        when(mockResponse.getStatus()).thenReturn(200);
+        when(mockResponse.readEntity(String.class)).thenReturn("{\"orderId\": 12345}");
+        when(mockInvocationBuilder.get()).thenReturn(rateLimitedResponse, mockResponse);
+
+        Order result = shipStationService.getOrder(12345);
+
+        assertNotNull(result);
+        assertEquals(12345L, result.getOrderId());
+        mockClientBuilder.verify(ClientBuilder::newClient, times(1));
+
+        InOrder inOrder = inOrder(mockInvocationBuilder, rateLimitedResponse);
+        inOrder.verify(mockInvocationBuilder).get();
+        inOrder.verify(rateLimitedResponse).close();
+        inOrder.verify(mockInvocationBuilder).get();
+    }
+
+    @Test
+    void testUnsubscribeToWebhookClosesResponse() throws Exception {
+        when(mockInvocationBuilder.delete()).thenReturn(mockResponse);
+        when(mockResponse.getStatus()).thenReturn(200);
+
+        shipStationService.unsubscribeToWebhook(99L);
+
+        verify(mockInvocationBuilder).delete();
+        verify(mockResponse, times(1)).close();
+    }
+
+    @Test
+    void testCloseClosesSharedClientIdempotentlyAndRejectsSubsequentRequests() throws Exception {
+        when(mockInvocationBuilder.get()).thenReturn(mockResponse);
+        when(mockResponse.getStatus()).thenReturn(200);
+        when(mockResponse.readEntity(String.class)).thenReturn("{\"orderId\": 12345}");
+
+        shipStationService.getOrder(12345);
+        shipStationService.close();
+        shipStationService.close();
+
+        verify(mockClient, times(1)).close();
+        assertThrows(IllegalStateException.class, () -> shipStationService.getOrder(12345));
+        mockClientBuilder.verify(ClientBuilder::newClient, times(1));
+    }
+
+    @Test
+    void testCloseBeforeAnyRequestIsSafeAndRejectsSubsequentRequests() {
+        shipStationService.close();
+        shipStationService.close();
+
+        mockClientBuilder.verify(ClientBuilder::newClient, never());
+        verify(mockClient, never()).close();
+        assertThrows(IllegalStateException.class, () -> shipStationService.getOrder(12345));
+    }
+
+    @Test
+    void testRepeatedRequestsAgainstLocalHttpServerReuseSingleClient() throws Exception {
+        mockClientBuilder.close();
+        mockClientBuilder = mockStatic(ClientBuilder.class, CALLS_REAL_METHODS);
+
+        String expectedAuth = "Basic " + Base64.getEncoder().encodeToString("key:secret".getBytes());
+        byte[] orderJson = "{\"orderId\":12345,\"orderNumber\":\"ORD-001\",\"orderStatus\":\"shipped\"}"
+                .getBytes(StandardCharsets.UTF_8);
+        AtomicInteger orderRequests = new AtomicInteger();
+        AtomicInteger webhookDeletes = new AtomicInteger();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/orders/", exchange -> {
+            assertEquals(expectedAuth, exchange.getRequestHeaders().getFirst("Authorization"));
+            orderRequests.incrementAndGet();
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, orderJson.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(orderJson);
+            }
+        });
+        server.createContext("/webhooks/webhookId/", exchange -> {
+            assertEquals("DELETE", exchange.getRequestMethod());
+            assertEquals(expectedAuth, exchange.getRequestHeaders().getFirst("Authorization"));
+            webhookDeletes.incrementAndGet();
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.start();
+
+        try {
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            try (API localApi = new API(baseUrl, "key", "secret")) {
+                mockClientBuilder.verify(ClientBuilder::newClient, never());
+                for (int i = 0; i < 10; i++) {
+                    Order order = localApi.getOrder(12345);
+                    assertEquals(12345L, order.getOrderId());
+                }
+                localApi.unsubscribeToWebhook(42L);
+            }
+            assertEquals(10, orderRequests.get());
+            assertEquals(1, webhookDeletes.get());
+            mockClientBuilder.verify(ClientBuilder::newClient, times(1));
+        } finally {
+            server.stop(0);
+        }
     }
 }
